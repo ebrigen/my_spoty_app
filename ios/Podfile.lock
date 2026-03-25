@@ -1,0 +1,39 @@
+PODS:
+  - audioplayers_darwin (0.0.1):
+    - Flutter
+    - FlutterMacOS
+  - ffmpeg_kit_min_gpl (6.0.3-LTS):
+    - ffmpeg_kit_min_gpl/min-gpl-lts (= 6.0.3-LTS)
+    - Flutter
+  - ffmpeg_kit_min_gpl/min-gpl-lts (6.0.3-LTS):
+    - Flutter
+  - Flutter (1.0.0)
+  - path_provider_foundation (0.0.1):
+    - Flutter
+    - FlutterMacOS
+
+DEPENDENCIES:
+  - audioplayers_darwin (from `.symlinks/plugins/audioplayers_darwin/darwin`)
+  - ffmpeg_kit_min_gpl (from `.symlinks/plugins/ffmpeg_kit_min_gpl/ios`)
+  - Flutter (from `Flutter`)
+  - path_provider_foundation (from `.symlinks/plugins/path_provider_foundation/darwin`)
+
+EXTERNAL SOURCES:
+  audioplayers_darwin:
+    :path: ".symlinks/plugins/audioplayers_darwin/darwin"
+  ffmpeg_kit_min_gpl:
+    :path: ".symlinks/plugins/ffmpeg_kit_min_gpl/ios"
+  Flutter:
+    :path: Flutter
+  path_provider_foundation:
+    :path: ".symlinks/plugins/path_provider_foundation/darwin"
+
+SPEC CHECKSUMS:
+  audioplayers_darwin: 4f9ca89d92d3d21cec7ec580e78ca888e5fb68bd
+  ffmpeg_kit_min_gpl: beac0e239178b83d2702a2abfe5d486c2e23f3c6
+  Flutter: cabc95a1d2626b1b06e7179b784ebcf0c0cde467
+  path_provider_foundation: bb55f6dbba17d0dccd6737fe6f7f34fbd0376880
+
+PODFILE CHECKSUM: fa906e966270e263e402cb58c9a55581228434e4
+
+COCOAPODS: 1.16.2
