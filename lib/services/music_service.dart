@@ -20,13 +20,18 @@ import 'package:http/http.dart' as http;
 /// Default backend server URL. Users can override it in Settings.
 const String kDefaultBackendBaseUrl = 'http://192.168.1.66:8000';
 
-/// Method channel for the Android foreground service that keeps playback
-/// alive while the screen is off or the app is backgrounded.
+/// Method channel for the native side that keeps playback alive and exposes
+/// lock-screen / notification media controls.
+///
+/// Android: handled by the foreground service (PlaybackService) via
+/// MainActivity. iOS: handled by the native MediaControlsPlugin
+/// (MPNowPlayingInfoCenter + MPRemoteCommandCenter).
 const MethodChannel _backgroundAudioChannel =
     MethodChannel('my_spoty_app/background_audio');
 
-/// Method channel used by the native Android side to forward lock-screen /
-/// notification media button presses (play, pause, next, previous) to Dart.
+/// Method channel used by the native side to forward lock-screen /
+/// notification media button presses (play, pause, toggle, next, previous)
+/// to Dart.
 const MethodChannel _mediaActionChannel =
     MethodChannel('my_spoty_app/media_actions');
 
@@ -35,7 +40,8 @@ class MusicService extends ChangeNotifier {
   factory MusicService() => _instance;
   MusicService._internal() {
     _log('MusicService initialized, seeding demo songs');
-    // Listen for lock-screen / notification media button presses (Android).
+    // Listen for lock-screen / notification / Control Center media button
+    // presses (Android foreground service + iOS MediaControlsPlugin).
     _mediaActionChannel.setMethodCallHandler(_onMediaAction);
     allSongs.addAll([
       Song(
@@ -197,9 +203,10 @@ class MusicService extends ChangeNotifier {
   }
 
   /// Pushes the current track's title/artist/duration to the native
-  /// MediaSession so the lock screen and notification show the right info.
+  /// MediaSession (Android) / NowPlayingInfoCenter (iOS) so the lock screen
+  /// and notification show the right info.
   Future<void> _updateMediaMetadata() async {
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !Platform.isIOS) return;
     final song = currentSong;
     if (song == null) return;
     try {
@@ -214,10 +221,11 @@ class MusicService extends ChangeNotifier {
     }
   }
 
-  /// Pushes the current play/pause state to the native MediaSession so the
-  /// lock screen shows the right button.
+  /// Pushes the current play/pause state to the native MediaSession
+  /// (Android) / NowPlayingInfoCenter (iOS) so the lock screen shows the
+  /// right button.
   Future<void> _updateMediaPlaybackState() async {
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !Platform.isIOS) return;
     try {
       await _backgroundAudioChannel.invokeMethod('updatePlaybackState', {
         'playing': isPlaying,
@@ -228,25 +236,37 @@ class MusicService extends ChangeNotifier {
     }
   }
 
-  /// Handles media button presses coming from the lock screen / notification.
+  /// Handles media button presses coming from the lock screen / notification
+  /// / Control Center.
   Future<void> _onMediaAction(MethodCall call) async {
     final action = call.arguments as String? ?? call.method;
     _log('Media action from system: $action');
-    switch (action) {
-      case 'play':
-        if (!isPlaying) await pauseResume();
-        break;
-      case 'pause':
-        if (isPlaying) await pauseResume();
-        break;
-      case 'next':
-        next();
-        break;
-      case 'previous':
-        previous();
-        break;
-      default:
-        _log('Unknown media action: $action');
+    try {
+      switch (action) {
+        case 'play':
+          if (!isPlaying) await pauseResume();
+          break;
+        case 'pause':
+          if (isPlaying) await pauseResume();
+          break;
+        case 'toggle':
+          // iOS Control Center sends a single toggle button.
+          await pauseResume();
+          break;
+        case 'next':
+          next();
+          break;
+        case 'previous':
+          previous();
+          break;
+        default:
+          _log('Unknown media action: $action');
+      }
+    } catch (e) {
+      // Never let a player error escape into the channel handler: it would
+      // surface as an unhandled async exception and could wedge the native
+      // media button state.
+      _log('Error handling media action "$action": $e');
     }
   }
 
