@@ -25,11 +25,18 @@ const String kDefaultBackendBaseUrl = 'http://192.168.1.66:8000';
 const MethodChannel _backgroundAudioChannel =
     MethodChannel('my_spoty_app/background_audio');
 
+/// Method channel used by the native Android side to forward lock-screen /
+/// notification media button presses (play, pause, next, previous) to Dart.
+const MethodChannel _mediaActionChannel =
+    MethodChannel('my_spoty_app/media_actions');
+
 class MusicService extends ChangeNotifier {
   static final MusicService _instance = MusicService._internal();
   factory MusicService() => _instance;
   MusicService._internal() {
     _log('MusicService initialized, seeding demo songs');
+    // Listen for lock-screen / notification media button presses (Android).
+    _mediaActionChannel.setMethodCallHandler(_onMediaAction);
     allSongs.addAll([
       Song(
         id: '1',
@@ -189,6 +196,60 @@ class MusicService extends ChangeNotifier {
     }
   }
 
+  /// Pushes the current track's title/artist/duration to the native
+  /// MediaSession so the lock screen and notification show the right info.
+  Future<void> _updateMediaMetadata() async {
+    if (!Platform.isAndroid) return;
+    final song = currentSong;
+    if (song == null) return;
+    try {
+      await _backgroundAudioChannel.invokeMethod('updateMetadata', {
+        'id': song.id,
+        'title': song.title,
+        'artist': song.artist,
+        'durationMs': duration.inMilliseconds,
+      });
+    } catch (e) {
+      _log('Could not update media metadata: $e');
+    }
+  }
+
+  /// Pushes the current play/pause state to the native MediaSession so the
+  /// lock screen shows the right button.
+  Future<void> _updateMediaPlaybackState() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _backgroundAudioChannel.invokeMethod('updatePlaybackState', {
+        'playing': isPlaying,
+        'positionMs': position.inMilliseconds,
+      });
+    } catch (e) {
+      _log('Could not update media playback state: $e');
+    }
+  }
+
+  /// Handles media button presses coming from the lock screen / notification.
+  Future<void> _onMediaAction(MethodCall call) async {
+    final action = call.arguments as String? ?? call.method;
+    _log('Media action from system: $action');
+    switch (action) {
+      case 'play':
+        if (!isPlaying) await pauseResume();
+        break;
+      case 'pause':
+        if (isPlaying) await pauseResume();
+        break;
+      case 'next':
+        next();
+        break;
+      case 'previous':
+        previous();
+        break;
+      default:
+        _log('Unknown media action: $action');
+    }
+  }
+
   Future<void> playSong(Song song) async {
     _log(
       'playSong called for "${song.title}" (id=${song.id}), localPath=${song.localPath}',
@@ -213,6 +274,8 @@ class MusicService extends ChangeNotifier {
       _log('Playback started for "${song.title}"');
       notifyListeners();
       await _startBackgroundService();
+      await _updateMediaMetadata();
+      await _updateMediaPlaybackState();
     } catch (e) {
       _log('Error in playSong: $e');
     }
@@ -224,12 +287,15 @@ class MusicService extends ChangeNotifier {
       await _activePlayer.pause();
       isPlaying = false;
       _log('Playback paused');
-      await _stopBackgroundService();
+      // Keep the foreground service (and its notification) alive while
+      // paused so the user can resume from the lock screen.
+      await _updateMediaPlaybackState();
     } else {
       await _activePlayer.resume();
       isPlaying = true;
       _log('Playback resumed');
       await _startBackgroundService();
+      await _updateMediaPlaybackState();
     }
     notifyListeners();
   }
@@ -428,6 +494,7 @@ class MusicService extends ChangeNotifier {
       _crossfading = false;
       _log('Crossfade complete, now playing "${nextSong.title}"');
       notifyListeners();
+      unawaited(_updateMediaMetadata());
     } catch (e) {
       _log('Crossfade error: $e');
       _cancelCrossfade();
