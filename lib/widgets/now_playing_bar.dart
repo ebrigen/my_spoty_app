@@ -15,7 +15,6 @@ class _NowPlayingBarState extends State<NowPlayingBar> {
   @override
   void initState() {
     super.initState();
-    music.attachAudioListeners();
     music.addListener(_onChange);
   }
 

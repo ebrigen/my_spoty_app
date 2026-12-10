@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:async';
+import 'dart:math';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:audioplayers/audioplayers.dart';
@@ -63,6 +64,7 @@ class MusicService extends ChangeNotifier {
   bool isRepeat = false;
   Duration position = Duration.zero;
   Duration duration = Duration.zero;
+  final Random _random = Random();
 
   // ---------------------------------------------------------------------------
   // AUDIO LISTENERS
@@ -176,7 +178,14 @@ class MusicService extends ChangeNotifier {
       return;
     }
     final idx = queue.indexOf(currentSong!);
-    final nextIdx = (idx + 1) % queue.length;
+    int nextIdx;
+    if (isShuffle && queue.length > 1) {
+      do {
+        nextIdx = _random.nextInt(queue.length);
+      } while (nextIdx == idx);
+    } else {
+      nextIdx = (idx + 1) % queue.length;
+    }
     _log('Next index: $nextIdx (from $idx)');
     playSong(queue[nextIdx]);
   }
@@ -200,6 +209,7 @@ class MusicService extends ChangeNotifier {
     song.isFavorite = !song.isFavorite;
     _log('Favorite toggled for "${song.title}": ${song.isFavorite}');
     notifyListeners();
+    unawaited(saveState());
   }
 
   List<Song> get favorites => allSongs.where((s) => s.isFavorite).toList();
@@ -234,6 +244,7 @@ class MusicService extends ChangeNotifier {
       }
     }
     notifyListeners();
+    unawaited(saveState());
   }
 
   Playlist createPlaylist(String name) {
@@ -245,6 +256,7 @@ class MusicService extends ChangeNotifier {
     );
     playlists.add(pl);
     notifyListeners();
+    unawaited(saveState());
     return pl;
   }
 
@@ -270,6 +282,7 @@ class MusicService extends ChangeNotifier {
         song.isDownloading = false;
         song.downloadProgress = 1.0;
         notifyListeners();
+        await saveState();
         return;
       }
 
@@ -286,6 +299,7 @@ class MusicService extends ChangeNotifier {
       song.isDownloading = false;
       _log('Download completed successfully for "${song.title}"');
       notifyListeners();
+      await saveState();
     } catch (e) {
       song.isDownloading = false;
       song.downloadProgress = 0.0;
@@ -316,6 +330,7 @@ class MusicService extends ChangeNotifier {
         song.isDownloading = false;
         song.downloadProgress = 1.0;
         notifyListeners();
+        await saveState();
         return;
       }
 
@@ -367,6 +382,7 @@ class MusicService extends ChangeNotifier {
         'Download + conversion completed successfully for "${song.title}"',
       );
       notifyListeners();
+      await saveState();
     } catch (e) {
       song.isDownloading = false;
       song.downloadProgress = 0.0;
