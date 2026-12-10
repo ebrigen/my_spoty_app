@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../services/music_service.dart';
 import '../screens/now_playing_screen.dart';
+import '../screens/queue_screen.dart';
 
 class NowPlayingBar extends StatefulWidget {
   const NowPlayingBar({super.key});
@@ -51,6 +52,14 @@ class _NowPlayingBarState extends State<NowPlayingBar> {
                     const SizedBox(height: 2),
                     Text(song.artist, style: const TextStyle(fontSize: 12, color: Colors.white70)),
                   ],
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.queue_music),
+                tooltip: 'Queue',
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const QueueScreen()),
                 ),
               ),
               IconButton(
