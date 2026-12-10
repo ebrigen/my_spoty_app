@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import 'package:ffmpeg_kit_min_gpl/ffmpeg_kit.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
@@ -18,6 +19,11 @@ import 'package:http/http.dart' as http;
 
 /// Default backend server URL. Users can override it in Settings.
 const String kDefaultBackendBaseUrl = 'http://192.168.1.66:8000';
+
+/// Method channel for the Android foreground service that keeps playback
+/// alive while the screen is off or the app is backgrounded.
+const MethodChannel _backgroundAudioChannel =
+    MethodChannel('my_spoty_app/background_audio');
 
 class MusicService extends ChangeNotifier {
   static final MusicService _instance = MusicService._internal();
@@ -162,6 +168,27 @@ class MusicService extends ChangeNotifier {
   // ---------------------------------------------------------------------------
   // PLAYBACK
   // ---------------------------------------------------------------------------
+  /// Starts the Android foreground service so audio keeps playing when the
+  /// app is backgrounded. No-op on other platforms (iOS uses the
+  /// UIBackgroundModes audio key instead).
+  Future<void> _startBackgroundService() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _backgroundAudioChannel.invokeMethod('start');
+    } catch (e) {
+      _log('Could not start background service: $e');
+    }
+  }
+
+  Future<void> _stopBackgroundService() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _backgroundAudioChannel.invokeMethod('stop');
+    } catch (e) {
+      _log('Could not stop background service: $e');
+    }
+  }
+
   Future<void> playSong(Song song) async {
     _log(
       'playSong called for "${song.title}" (id=${song.id}), localPath=${song.localPath}',
@@ -185,6 +212,7 @@ class MusicService extends ChangeNotifier {
       isPlaying = true;
       _log('Playback started for "${song.title}"');
       notifyListeners();
+      await _startBackgroundService();
     } catch (e) {
       _log('Error in playSong: $e');
     }
@@ -196,10 +224,12 @@ class MusicService extends ChangeNotifier {
       await _activePlayer.pause();
       isPlaying = false;
       _log('Playback paused');
+      await _stopBackgroundService();
     } else {
       await _activePlayer.resume();
       isPlaying = true;
       _log('Playback resumed');
+      await _startBackgroundService();
     }
     notifyListeners();
   }
@@ -337,6 +367,7 @@ class MusicService extends ChangeNotifier {
       if (isPlaying) {
         await _activePlayer.pause();
         isPlaying = false;
+        await _stopBackgroundService();
       }
     } catch (e) {
       _log('Error pausing on sleep timer: $e');
