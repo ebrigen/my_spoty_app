@@ -1,9 +1,11 @@
 import 'dart:io';
 import 'dart:async';
+import 'dart:math';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import 'package:ffmpeg_kit_min_gpl/ffmpeg_kit.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
@@ -15,14 +17,32 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-const String backendBaseUrl = 'http://192.168.1.66:8000';
+/// Default backend server URL. Users can override it in Settings.
+const String kDefaultBackendBaseUrl = 'http://192.168.1.66:8000';
 
-// ⬆️ in produzione metti l’URL del tuo server
+/// Method channel for the native side that keeps playback alive and exposes
+/// lock-screen / notification media controls.
+///
+/// Android: handled by the foreground service (PlaybackService) via
+/// MainActivity. iOS: handled by the native MediaControlsPlugin
+/// (MPNowPlayingInfoCenter + MPRemoteCommandCenter).
+const MethodChannel _backgroundAudioChannel =
+    MethodChannel('my_spoty_app/background_audio');
+
+/// Method channel used by the native side to forward lock-screen /
+/// notification media button presses (play, pause, toggle, next, previous)
+/// to Dart.
+const MethodChannel _mediaActionChannel =
+    MethodChannel('my_spoty_app/media_actions');
+
 class MusicService extends ChangeNotifier {
   static final MusicService _instance = MusicService._internal();
   factory MusicService() => _instance;
   MusicService._internal() {
     _log('MusicService initialized, seeding demo songs');
+    // Listen for lock-screen / notification / Control Center media button
+    // presses (Android foreground service + iOS MediaControlsPlugin).
+    _mediaActionChannel.setMethodCallHandler(_onMediaAction);
     allSongs.addAll([
       Song(
         id: '1',
@@ -53,7 +73,18 @@ class MusicService extends ChangeNotifier {
     }
   }
 
-  final AudioPlayer _audioPlayer = AudioPlayer();
+  // Two players so we can overlap tracks during a crossfade.
+  final AudioPlayer _playerA = AudioPlayer();
+  final AudioPlayer _playerB = AudioPlayer();
+  bool _aActive = true;
+  AudioPlayer get _activePlayer => _aActive ? _playerA : _playerB;
+
+  bool _crossfading = false;
+  int _crossfadeGen = 0;
+
+  Timer? _sleepTimer;
+  DateTime? sleepTimerEndsAt;
+
   final List<Song> allSongs = [];
   final List<Song> queue = [];
   final List<Playlist> playlists = [];
@@ -63,25 +94,56 @@ class MusicService extends ChangeNotifier {
   bool isRepeat = false;
   Duration position = Duration.zero;
   Duration duration = Duration.zero;
+  final Random _random = Random();
+
+  // ---- Settings (persisted) ----
+  String backendBaseUrl = kDefaultBackendBaseUrl;
+  int crossfadeSeconds = 0;
+
+  void setBackendUrl(String url) {
+    final trimmed = url.trim();
+    backendBaseUrl = trimmed.isEmpty ? kDefaultBackendBaseUrl : trimmed;
+    _log('Backend URL set to: $backendBaseUrl');
+    notifyListeners();
+    unawaited(saveState());
+  }
+
+  void setCrossfadeSeconds(int seconds) {
+    crossfadeSeconds = seconds.clamp(0, 12);
+    _log('Crossfade set to ${crossfadeSeconds}s');
+    notifyListeners();
+    unawaited(saveState());
+  }
 
   // ---------------------------------------------------------------------------
   // AUDIO LISTENERS
   // ---------------------------------------------------------------------------
   void attachAudioListeners() {
     _log('Attaching audio listeners');
-    _audioPlayer.onPositionChanged.listen((p) {
+    _attachPlayer(_playerA);
+    _attachPlayer(_playerB);
+  }
+
+  void _attachPlayer(AudioPlayer player) {
+    player.onPositionChanged.listen((p) {
+      // Only track position from the active player, and freeze it while a
+      // crossfade is in progress (the incoming player is still silent).
+      if (player != _activePlayer || _crossfading) return;
       position = p;
       if (p.inSeconds % 5 == 0) {
         _log('Position changed: ${p.inSeconds}s');
       }
       notifyListeners();
+      _maybeStartCrossfade(p);
     });
-    _audioPlayer.onDurationChanged.listen((d) {
+    player.onDurationChanged.listen((d) {
+      if (player != _activePlayer || _crossfading) return;
       duration = d;
       _log('Duration set: ${d.inSeconds}s');
       notifyListeners();
     });
-    _audioPlayer.onPlayerComplete.listen((_) {
+    player.onPlayerComplete.listen((_) {
+      if (player != _activePlayer || _crossfading) return;
       _log('Playback complete');
       if (isRepeat && currentSong != null) {
         _log('Repeat is ON, replaying current song: ${currentSong!.title}');
@@ -119,6 +181,95 @@ class MusicService extends ChangeNotifier {
   // ---------------------------------------------------------------------------
   // PLAYBACK
   // ---------------------------------------------------------------------------
+  /// Starts the Android foreground service so audio keeps playing when the
+  /// app is backgrounded. No-op on other platforms (iOS uses the
+  /// UIBackgroundModes audio key instead).
+  Future<void> _startBackgroundService() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _backgroundAudioChannel.invokeMethod('start');
+    } catch (e) {
+      _log('Could not start background service: $e');
+    }
+  }
+
+  Future<void> _stopBackgroundService() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _backgroundAudioChannel.invokeMethod('stop');
+    } catch (e) {
+      _log('Could not stop background service: $e');
+    }
+  }
+
+  /// Pushes the current track's title/artist/duration to the native
+  /// MediaSession (Android) / NowPlayingInfoCenter (iOS) so the lock screen
+  /// and notification show the right info.
+  Future<void> _updateMediaMetadata() async {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    final song = currentSong;
+    if (song == null) return;
+    try {
+      await _backgroundAudioChannel.invokeMethod('updateMetadata', {
+        'id': song.id,
+        'title': song.title,
+        'artist': song.artist,
+        'durationMs': duration.inMilliseconds,
+      });
+    } catch (e) {
+      _log('Could not update media metadata: $e');
+    }
+  }
+
+  /// Pushes the current play/pause state to the native MediaSession
+  /// (Android) / NowPlayingInfoCenter (iOS) so the lock screen shows the
+  /// right button.
+  Future<void> _updateMediaPlaybackState() async {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    try {
+      await _backgroundAudioChannel.invokeMethod('updatePlaybackState', {
+        'playing': isPlaying,
+        'positionMs': position.inMilliseconds,
+      });
+    } catch (e) {
+      _log('Could not update media playback state: $e');
+    }
+  }
+
+  /// Handles media button presses coming from the lock screen / notification
+  /// / Control Center.
+  Future<void> _onMediaAction(MethodCall call) async {
+    final action = call.arguments as String? ?? call.method;
+    _log('Media action from system: $action');
+    try {
+      switch (action) {
+        case 'play':
+          if (!isPlaying) await pauseResume();
+          break;
+        case 'pause':
+          if (isPlaying) await pauseResume();
+          break;
+        case 'toggle':
+          // iOS Control Center sends a single toggle button.
+          await pauseResume();
+          break;
+        case 'next':
+          next();
+          break;
+        case 'previous':
+          previous();
+          break;
+        default:
+          _log('Unknown media action: $action');
+      }
+    } catch (e) {
+      // Never let a player error escape into the channel handler: it would
+      // surface as an unhandled async exception and could wedge the native
+      // media button state.
+      _log('Error handling media action "$action": $e');
+    }
+  }
+
   Future<void> playSong(Song song) async {
     _log(
       'playSong called for "${song.title}" (id=${song.id}), localPath=${song.localPath}',
@@ -128,11 +279,23 @@ class MusicService extends ChangeNotifier {
       return;
     }
     try {
-      await _audioPlayer.play(DeviceFileSource(song.localPath!));
+      // A manual selection cancels any in-progress crossfade and resets to
+      // player A so state stays predictable.
+      _cancelCrossfade();
+      await _playerA.stop();
+      await _playerB.stop();
+      await _playerA.setVolume(1.0);
+      await _playerB.setVolume(1.0);
+      _aActive = true;
+
+      await _activePlayer.play(DeviceFileSource(song.localPath!));
       currentSong = song;
       isPlaying = true;
       _log('Playback started for "${song.title}"');
       notifyListeners();
+      await _startBackgroundService();
+      await _updateMediaMetadata();
+      await _updateMediaPlaybackState();
     } catch (e) {
       _log('Error in playSong: $e');
     }
@@ -141,20 +304,25 @@ class MusicService extends ChangeNotifier {
   Future<void> pauseResume() async {
     _log('pauseResume called, isPlaying=$isPlaying');
     if (isPlaying) {
-      await _audioPlayer.pause();
+      await _activePlayer.pause();
       isPlaying = false;
       _log('Playback paused');
+      // Keep the foreground service (and its notification) alive while
+      // paused so the user can resume from the lock screen.
+      await _updateMediaPlaybackState();
     } else {
-      await _audioPlayer.resume();
+      await _activePlayer.resume();
       isPlaying = true;
       _log('Playback resumed');
+      await _startBackgroundService();
+      await _updateMediaPlaybackState();
     }
     notifyListeners();
   }
 
   Future<void> seek(Duration d) async {
     _log('Seeking to ${d.inSeconds}s');
-    await _audioPlayer.seek(d);
+    await _activePlayer.seek(d);
   }
 
   void toggleShuffle() {
@@ -169,16 +337,32 @@ class MusicService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Returns the song that [next] would play, without playing it.
+  /// Used by the crossfade engine to preload the upcoming track.
+  Song? peekNextSong() {
+    if (queue.isEmpty || currentSong == null) return null;
+    final idx = queue.indexOf(currentSong!);
+    if (idx < 0) return null;
+    int nextIdx;
+    if (isShuffle && queue.length > 1) {
+      do {
+        nextIdx = _random.nextInt(queue.length);
+      } while (nextIdx == idx);
+    } else {
+      nextIdx = (idx + 1) % queue.length;
+    }
+    return queue[nextIdx];
+  }
+
   void next() {
     _log('next() called');
-    if (queue.isEmpty || currentSong == null) {
+    final song = peekNextSong();
+    if (song == null) {
       _log('Cannot go next: queue empty or currentSong is null');
       return;
     }
-    final idx = queue.indexOf(currentSong!);
-    final nextIdx = (idx + 1) % queue.length;
-    _log('Next index: $nextIdx (from $idx)');
-    playSong(queue[nextIdx]);
+    _log('Going next: "${song.title}"');
+    playSong(song);
   }
 
   void previous() {
@@ -194,12 +378,162 @@ class MusicService extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
+  // QUEUE MANAGEMENT
+  // ---------------------------------------------------------------------------
+  void removeFromQueue(Song song) {
+    queue.remove(song);
+    _log('Removed "${song.title}" from queue. Queue length: ${queue.length}');
+    notifyListeners();
+  }
+
+  void reorderQueue(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= queue.length) return;
+    if (newIndex < 0 || newIndex > queue.length) return;
+    final song = queue.removeAt(oldIndex);
+    queue.insert(newIndex, song);
+    _log('Queue reordered: $oldIndex -> $newIndex');
+    notifyListeners();
+  }
+
+  /// Inserts [song] right after the currently playing one.
+  void playNext(Song song) {
+    if (currentSong == null) {
+      queue.insert(0, song);
+    } else {
+      final idx = queue.indexOf(currentSong!);
+      queue.insert(idx + 1, song);
+    }
+    _log('Added "${song.title}" after current song');
+    notifyListeners();
+  }
+
+  void clearQueue() {
+    queue.clear();
+    _log('Queue cleared');
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // SLEEP TIMER
+  // ---------------------------------------------------------------------------
+  /// Remaining time before the sleep timer pauses playback, or null if no
+  /// timer is active.
+  Duration? get sleepTimerRemaining {
+    final end = sleepTimerEndsAt;
+    if (end == null) return null;
+    final remaining = end.difference(DateTime.now());
+    return remaining.isNegative ? Duration.zero : remaining;
+  }
+
+  void setSleepTimer(Duration d) {
+    _sleepTimer?.cancel();
+    if (d <= Duration.zero) {
+      cancelSleepTimer();
+      return;
+    }
+    sleepTimerEndsAt = DateTime.now().add(d);
+    _sleepTimer = Timer(d, _onSleepTimerFired);
+    _log('Sleep timer set for ${d.inMinutes} minutes');
+    notifyListeners();
+  }
+
+  void cancelSleepTimer() {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    sleepTimerEndsAt = null;
+    _log('Sleep timer cancelled');
+    notifyListeners();
+  }
+
+  Future<void> _onSleepTimerFired() async {
+    _sleepTimer = null;
+    sleepTimerEndsAt = null;
+    _log('Sleep timer fired, pausing playback');
+    try {
+      if (isPlaying) {
+        await _activePlayer.pause();
+        isPlaying = false;
+        await _stopBackgroundService();
+      }
+    } catch (e) {
+      _log('Error pausing on sleep timer: $e');
+    }
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // CROSSFADE
+  // ---------------------------------------------------------------------------
+  void _cancelCrossfade() {
+    _crossfadeGen++;
+    _crossfading = false;
+  }
+
+  void _maybeStartCrossfade(Duration pos) {
+    if (crossfadeSeconds <= 0 || _crossfading || !isPlaying) return;
+    if (duration <= Duration.zero) return;
+    final remaining = duration - pos;
+    if (remaining > Duration(seconds: crossfadeSeconds)) return;
+    final nextSong = peekNextSong();
+    if (nextSong == null || nextSong.localPath == null) return;
+    unawaited(_startCrossfade(nextSong, remaining));
+  }
+
+  Future<void> _startCrossfade(Song nextSong, Duration remaining) async {
+    final gen = ++_crossfadeGen;
+    _crossfading = true;
+    _log('Starting crossfade to "${nextSong.title}"');
+
+    final incoming = _aActive ? _playerB : _playerA;
+    final outgoing = _activePlayer;
+
+    try {
+      await incoming.setVolume(0.0);
+      await incoming.play(DeviceFileSource(nextSong.localPath!));
+
+      // Fade over the shorter of: remaining track time, configured crossfade.
+      final fadeMs =
+          remaining.inMilliseconds.clamp(0, crossfadeSeconds * 1000);
+      const steps = 20;
+      final stepMs = fadeMs ~/ steps;
+
+      for (var i = 1; i <= steps; i++) {
+        if (gen != _crossfadeGen) return; // cancelled by user action
+        await Future<void>.delayed(Duration(milliseconds: stepMs));
+        if (gen != _crossfadeGen) return;
+        final t = i / steps;
+        await incoming.setVolume(t);
+        await outgoing.setVolume(1.0 - t);
+      }
+      if (gen != _crossfadeGen) return;
+
+      await outgoing.stop();
+      await outgoing.setVolume(1.0);
+      _aActive = !_aActive;
+      currentSong = nextSong;
+      _crossfading = false;
+      _log('Crossfade complete, now playing "${nextSong.title}"');
+      notifyListeners();
+      unawaited(_updateMediaMetadata());
+    } catch (e) {
+      _log('Crossfade error: $e');
+      _cancelCrossfade();
+      try {
+        await incoming.stop();
+        await incoming.setVolume(1.0);
+        await outgoing.setVolume(1.0);
+      } catch (_) {}
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // FAVORITES / PLAYLISTS
   // ---------------------------------------------------------------------------
   void toggleFavorite(Song song) {
     song.isFavorite = !song.isFavorite;
     _log('Favorite toggled for "${song.title}": ${song.isFavorite}');
     notifyListeners();
+    unawaited(saveState());
   }
 
   List<Song> get favorites => allSongs.where((s) => s.isFavorite).toList();
@@ -234,6 +568,7 @@ class MusicService extends ChangeNotifier {
       }
     }
     notifyListeners();
+    unawaited(saveState());
   }
 
   Playlist createPlaylist(String name) {
@@ -245,11 +580,56 @@ class MusicService extends ChangeNotifier {
     );
     playlists.add(pl);
     notifyListeners();
+    unawaited(saveState());
     return pl;
   }
 
-  List<Song> songsInPlaylist(Playlist p) =>
-      allSongs.where((s) => p.songIds.contains(s.id)).toList();
+  /// Songs of [p] in the order stored in the playlist (not library order).
+  List<Song> songsInPlaylist(Playlist p) {
+    final byId = {for (final s in allSongs) s.id: s};
+    return p.songIds.map((id) => byId[id]).whereType<Song>().toList();
+  }
+
+  void removeFromPlaylist(Playlist p, Song song) {
+    p.songIds.remove(song.id);
+    _log('Removed "${song.title}" from playlist "${p.name}"');
+    notifyListeners();
+    unawaited(saveState());
+  }
+
+  void reorderPlaylist(Playlist p, int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= p.songIds.length) return;
+    if (newIndex < 0 || newIndex > p.songIds.length) return;
+    final id = p.songIds.removeAt(oldIndex);
+    p.songIds.insert(newIndex, id);
+    _log('Playlist "${p.name}" reordered: $oldIndex -> $newIndex');
+    notifyListeners();
+    unawaited(saveState());
+  }
+
+  void renamePlaylist(Playlist p, String newName) {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    p.name = trimmed;
+    _log('Playlist renamed to "$trimmed"');
+    notifyListeners();
+    unawaited(saveState());
+  }
+
+  void deletePlaylist(Playlist p) {
+    playlists.remove(p);
+    _log('Playlist "${p.name}" deleted');
+    notifyListeners();
+    unawaited(saveState());
+  }
+
+  void setPlaylistStyle(Playlist p, {String? icon, int? colorValue}) {
+    if (icon != null) p.icon = icon;
+    if (colorValue != null) p.colorValue = colorValue;
+    _log('Playlist "${p.name}" style updated');
+    notifyListeners();
+    unawaited(saveState());
+  }
 
   // ---------------------------------------------------------------------------
   // DOWNLOAD (BACKEND)
@@ -270,6 +650,7 @@ class MusicService extends ChangeNotifier {
         song.isDownloading = false;
         song.downloadProgress = 1.0;
         notifyListeners();
+        await saveState();
         return;
       }
 
@@ -286,6 +667,7 @@ class MusicService extends ChangeNotifier {
       song.isDownloading = false;
       _log('Download completed successfully for "${song.title}"');
       notifyListeners();
+      await saveState();
     } catch (e) {
       song.isDownloading = false;
       song.downloadProgress = 0.0;
@@ -316,6 +698,7 @@ class MusicService extends ChangeNotifier {
         song.isDownloading = false;
         song.downloadProgress = 1.0;
         notifyListeners();
+        await saveState();
         return;
       }
 
@@ -367,6 +750,7 @@ class MusicService extends ChangeNotifier {
         'Download + conversion completed successfully for "${song.title}"',
       );
       notifyListeners();
+      await saveState();
     } catch (e) {
       song.isDownloading = false;
       song.downloadProgress = 0.0;
@@ -645,6 +1029,7 @@ class MusicService extends ChangeNotifier {
       'name': p.name,
       'songIds': p.songIds,
       'icon': p.icon,
+      'colorValue': p.colorValue,
     };
   }
 
@@ -654,6 +1039,7 @@ class MusicService extends ChangeNotifier {
       name: json['name'] as String,
       songIds: List<String>.from(json['songIds'] as List<dynamic>),
       icon: json['icon'] as String? ?? '🎵',
+      colorValue: json['colorValue'] as int? ?? 0xFF1DB954,
     );
   }
 
@@ -690,6 +1076,8 @@ class MusicService extends ChangeNotifier {
       final data = {
         'songs': allSongs.map(_songToJson).toList(),
         'playlists': playlists.map(_playlistToJson).toList(),
+        'backendBaseUrl': backendBaseUrl,
+        'crossfadeSeconds': crossfadeSeconds,
       };
       await file.writeAsString(jsonEncode(data), flush: true);
       _log('State saved to ${file.path}');
@@ -730,6 +1118,11 @@ class MusicService extends ChangeNotifier {
               .map((e) => _playlistFromJson(e as Map<String, dynamic>))
               .toList(),
         );
+
+      backendBaseUrl =
+          decoded['backendBaseUrl'] as String? ?? kDefaultBackendBaseUrl;
+      crossfadeSeconds =
+          (decoded['crossfadeSeconds'] as num?)?.toInt() ?? 0;
 
       _log(
         'State loaded: ${allSongs.length} songs, '

@@ -9,7 +9,10 @@ class PlaylistTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListTile(
-      leading: CircleAvatar(child: Text(playlist.icon)),
+      leading: CircleAvatar(
+        backgroundColor: Color(playlist.colorValue),
+        child: Text(playlist.icon),
+      ),
       title: Text(playlist.name),
       subtitle: Text('${playlist.songIds.length} songs'),
       onTap: onTap,

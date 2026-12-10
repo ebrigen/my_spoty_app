@@ -7,7 +7,6 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   final musicService = MusicService();
-  await musicService.restoreDownloadedSongs();
   await musicService.loadState();
   musicService.attachAudioListeners();
 

@@ -1,13 +1,15 @@
 class Playlist {
   final String id;
-  final String name;
+  String name;
   final List<String> songIds;
-  final String icon;
+  String icon;
+  int colorValue;
 
   Playlist({
     required this.id,
     required this.name,
     required this.songIds,
     this.icon = '🎵',
+    this.colorValue = 0xFF1DB954,
   });
 }
