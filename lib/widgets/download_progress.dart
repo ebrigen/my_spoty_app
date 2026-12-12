@@ -42,6 +42,8 @@ String downloadStatusText(Song song) {
       return 'Server downloading $pct$left';
     case 'converting':
       return 'Server converting to MP3$left';
+    case 'queued':
+      return 'Waiting in queue';
     case 'transferring':
       return 'Downloading to phone $pct';
     default:
@@ -60,9 +62,7 @@ class DownloadStatus extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final indeterminate = song.downloadProgress <= 0 ||
-        song.downloadStage == 'converting' ||
-        song.downloadStage == 'preparing';
+    final indeterminate = song.progressIsIndeterminate;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [

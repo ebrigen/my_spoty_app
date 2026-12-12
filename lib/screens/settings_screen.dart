@@ -1,3 +1,4 @@
+import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 import '../services/music_service.dart';
 
@@ -29,6 +30,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
     FocusScope.of(context).unfocus();
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Backend URL saved')),
+    );
+  }
+
+  bool _testing = false;
+
+  /// Calls the server's /status endpoint (cheap, no side effects) with the
+  /// address currently typed, saved or not.
+  Future<void> _testConnection() async {
+    final typed = _urlController.text.trim();
+    final base = typed.isEmpty ? kDefaultBackendBaseUrl : typed;
+    setState(() => _testing = true);
+    String message;
+    final started = DateTime.now();
+    try {
+      final res = await http
+          .get(Uri.parse('$base/status/AAAAAAAAAAA'))
+          .timeout(const Duration(seconds: 6));
+      final ms = DateTime.now().difference(started).inMilliseconds;
+      message = res.statusCode == 200
+          ? 'Connected to the server ($ms ms)'
+          : 'Server answered with status ${res.statusCode} - is this the right address?';
+    } catch (e) {
+      message = 'Cannot reach $base. Check the address, that the server is '
+          'running and, away from home, that Tailscale is on.';
+    }
+    if (!mounted) return;
+    setState(() => _testing = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 5)),
     );
   }
 
@@ -65,6 +95,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
             value: music.showLyrics,
             onChanged: music.setShowLyrics,
           ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.graphic_eq),
+            title: const Text('Sync lyrics from the audio'),
+            subtitle: const Text(
+                'The server listens to the song to time each line (slower the first time)'),
+            value: music.syncLyricsFromServer,
+            onChanged: music.setSyncLyricsFromServer,
+          ),
           const Divider(height: 32),
           const Text(
             'Downloads',
@@ -75,18 +114,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
             controller: _urlController,
             decoration: const InputDecoration(
               labelText: 'Backend server URL',
-              helperText: 'Used for YouTube search and downloads',
+              hintText: kTailscaleUrlHint,
+              helperText: 'Used for YouTube search and downloads. A Tailscale '
+                  'address (100.x.x.x) works from anywhere.',
+              helperMaxLines: 3,
               border: OutlineInputBorder(),
             ),
             onSubmitted: (_) => _saveUrl(),
           ),
           const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerRight,
-            child: ElevatedButton(
-              onPressed: _saveUrl,
-              child: const Text('Save'),
-            ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              OutlinedButton.icon(
+                onPressed: _testing ? null : _testConnection,
+                icon: _testing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.wifi_tethering),
+                label: const Text('Test connection'),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: _saveUrl,
+                child: const Text('Save'),
+              ),
+            ],
           ),
           const Divider(height: 32),
           const Text(

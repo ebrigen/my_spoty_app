@@ -1,5 +1,6 @@
 import Flutter
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate {
@@ -8,6 +9,7 @@ import UIKit
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
+    UNUserNotificationCenter.current().delegate = self as? UNUserNotificationCenterDelegate
     // Native lock-screen / Control Center media controls (MPNowPlayingInfoCenter
     // + MPRemoteCommandCenter), mirroring the Android PlaybackService setup.
     if let registrar = self.registrar(forPlugin: "MediaControlsPlugin") {

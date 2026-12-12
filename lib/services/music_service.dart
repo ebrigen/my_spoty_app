@@ -14,12 +14,36 @@ import '../models/activity_entry.dart';
 import '../models/playlist.dart';
 import '../models/song.dart';
 import '../models/youtube_search_result.dart';
+import 'lyrics_service.dart';
+import 'notification_service.dart';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+/// One running download: lets the UI cancel it, even mid-transfer.
+class _DownloadJob {
+  bool cancelled = false;
+  HttpClient? client;
+
+  void cancel() {
+    cancelled = true;
+    client?.close(force: true);
+  }
+
+  void throwIfCancelled() {
+    if (cancelled) throw const _DownloadCancelled();
+  }
+}
+
+class _DownloadCancelled implements Exception {
+  const _DownloadCancelled();
+}
+
 /// Default backend server URL. Users can override it in Settings.
 const String kDefaultBackendBaseUrl = 'http://192.168.1.66:8000';
+
+/// Placeholder shown in Settings: a Tailscale address works from anywhere.
+const String kTailscaleUrlHint = 'http://100.x.y.z:8000';
 
 /// Method channel for the native side that keeps playback alive and exposes
 /// lock-screen / notification media controls.
@@ -125,6 +149,7 @@ class MusicService extends ChangeNotifier {
   // ---- Settings (persisted) ----
   String backendBaseUrl = kDefaultBackendBaseUrl;
   int crossfadeSeconds = 0;
+  bool syncLyricsFromServer = true; // timing from the audio, done by the server
   bool showLyrics = true; // show lyrics on Now Playing by default
   double volume = 1.0; // 0.0 - 1.0, app-level player volume
 
@@ -144,6 +169,18 @@ class MusicService extends ChangeNotifier {
     }
     notifyListeners();
     // persisted by the UI on slider release (saveState), not on every tick
+  }
+
+  void setLyricsOffset(Song song, int ms) {
+    song.lyricsOffsetMs = ms.clamp(-10000, 10000);
+    notifyListeners();
+    unawaited(saveState());
+  }
+
+  void setSyncLyricsFromServer(bool v) {
+    syncLyricsFromServer = v;
+    notifyListeners();
+    unawaited(saveState());
   }
 
   void setShowLyrics(bool v) {
@@ -697,71 +734,339 @@ class MusicService extends ChangeNotifier {
   // ---------------------------------------------------------------------------
   // DOWNLOAD (BACKEND)
   // ---------------------------------------------------------------------------
-  /// Returns true if the song is available locally after the call.
-  Future<bool> downloadSong(Song song) async {
-    _log('downloadSong called for "${song.title}" (id=${song.id})');
+  // ---------------------------------------------------------------------------
+  // DOWNLOAD QUEUE
+  // ---------------------------------------------------------------------------
+  // The backend does the slow part (YouTube download + MP3 conversion). A job
+  // asks it to prepare the file (/prepare), follows /status until it is ready,
+  // then fetches the finished file (/download), which is quick. The server
+  // keeps working while the phone sleeps, so an interrupted job just resumes
+  // (the pending ids are persisted and restarted on launch).
+  static const int _maxConcurrentDownloads = 2;
+  final List<Song> _downloadQueue = [];
+  final Map<String, _DownloadJob> _activeJobs = {};
+  final Map<String, Completer<bool>> _downloadWaiters = {};
+  final List<String> _resumeDownloadIds = []; // from the last session
+
+  /// Ids of songs queued or downloading, saved so they resume after a restart.
+  List<String> get pendingDownloadIds => [
+        ..._activeJobs.keys,
+        ..._downloadQueue.map((s) => s.id),
+      ];
+
+  /// Queues [song] for download. Completes with true if the song is available
+  /// locally afterwards. Asking again for a song already queued returns the
+  /// same future.
+  Future<bool> downloadSong(Song song) {
+    final running = _downloadWaiters[song.id];
+    if (running != null) return running.future;
+
+    final waiter = Completer<bool>();
+    _downloadWaiters[song.id] = waiter;
+    song.isDownloading = true;
+    song.downloadStage = 'queued';
+    song.downloadProgress = 0.0;
+    song.downloadEtaSeconds = null;
+    _downloadQueue.add(song);
+    _log('downloadSong queued "${song.title}" (id=${song.id})');
     _record(ActivityEntry(
         operation: 'Download',
         subject: song.title,
-        status: ActivityStatus.started));
-    song.isDownloading = true;
-    song.downloadProgress = 0.0;
-    notifyListeners();
+        status: ActivityStatus.started,
+        songId: song.id,
+        message: 'Queued'));
+    unawaited(NotificationService.instance.requestPermissionOnce());
+    unawaited(saveState());
+    _pumpDownloads();
+    return waiter.future;
+  }
 
+  /// Cancels a queued or running download. The server may keep preparing the
+  /// file (it is reused if you download the song again).
+  void cancelDownload(Song song) {
+    final job = _activeJobs[song.id];
+    if (job != null) {
+      job.cancel(); // _runDownload does the cleanup
+      return;
+    }
+    if (_downloadQueue.remove(song)) {
+      song.isDownloading = false;
+      song.downloadProgress = 0.0;
+      _downloadWaiters.remove(song.id)?.complete(false);
+      _record(ActivityEntry(
+          operation: 'Download',
+          subject: song.title,
+          status: ActivityStatus.cancelled,
+          songId: song.id));
+      unawaited(saveState());
+    }
+  }
+
+  /// Restarts downloads that were pending when the app was last closed.
+  void resumePendingDownloads() {
+    final ids = List<String>.of(_resumeDownloadIds);
+    _resumeDownloadIds.clear();
+    for (final id in ids) {
+      final match = allSongs.where((s) => s.id == id);
+      if (match.isEmpty) continue;
+      final song = match.first;
+      if (song.localPath == null) unawaited(downloadSong(song));
+    }
+  }
+
+  void _pumpDownloads() {
+    while (_activeJobs.length < _maxConcurrentDownloads &&
+        _downloadQueue.isNotEmpty) {
+      final song = _downloadQueue.removeAt(0);
+      final job = _DownloadJob();
+      _activeJobs[song.id] = job;
+      unawaited(_runDownload(song, job));
+    }
+  }
+
+  Future<void> _runDownload(Song song, _DownloadJob job) async {
+    var ok = false;
+    var cancelled = false;
+    String? error;
+    String? note;
     try {
+      song.downloadStage = 'preparing';
+      notifyListeners();
+
       final songsDir = await _getSongsDirectory();
       final outPath = '${songsDir.path}/${song.id}.mp3';
 
       if (File(outPath).existsSync()) {
-        _log('File already exists, skipping download. Marking song as ready.');
         song.localPath = outPath;
-        song.isDownloading = false;
-        song.downloadProgress = 1.0;
-        notifyListeners();
-        _record(ActivityEntry(
-            operation: 'Download',
-            subject: song.title,
-            status: ActivityStatus.success,
-            message: 'Already on device'));
-        await saveState();
-        return true;
+        note = 'Already on device';
+        ok = true;
+      } else {
+        final videoId = Uri.parse(song.youtubeUrl).queryParameters['v'] ?? '';
+        if (videoId.isEmpty) {
+          throw Exception('Invalid YouTube URL: missing video id');
+        }
+        await _prepareOnServer(videoId, song, job);
+        song.localPath = await _fetchWithRetry(videoId, song, job);
+        ok = true;
       }
-
-      // 👉 estrai videoId da YouTube URL
-      final videoId = Uri.parse(song.youtubeUrl).queryParameters['v'] ?? '';
-      if (videoId.isEmpty) {
-        throw Exception('Invalid YouTube URL: missing video id');
-      }
-
-      final downloadedPath = await _downloadFromBackendWithRetry(videoId, song);
-
-      song.localPath = downloadedPath;
-      song.downloadProgress = 1.0;
-      song.isDownloading = false;
-      _log('Download completed successfully for "${song.title}"');
-      _record(ActivityEntry(
-          operation: 'Download',
-          subject: song.title,
-          status: ActivityStatus.success));
-      await saveState();
-      return true;
+    } on _DownloadCancelled {
+      cancelled = true;
     } catch (e) {
-      song.isDownloading = false;
-      song.downloadProgress = 0.0;
-      _log('Download error (backend): $e');
+      if (job.cancelled) {
+        cancelled = true; // the abort surfaced as a socket error
+      } else {
+        error = e.toString().replaceFirst('Exception: ', '');
+        _log('Download error for "${song.title}": $error');
+      }
+    }
+
+    if (!ok) {
       // don't leave a partial mp3 behind: it would look "already downloaded"
       try {
         final dir = await _getSongsDirectory();
         final partial = File('${dir.path}/${song.id}.mp3');
         if (partial.existsSync()) await partial.delete();
       } catch (_) {}
+    }
+
+    song.isDownloading = false;
+    song.downloadProgress = ok ? 1.0 : 0.0;
+    song.downloadEtaSeconds = null;
+    _activeJobs.remove(song.id);
+    _downloadWaiters.remove(song.id)?.complete(ok);
+
+    if (ok) {
+      _record(ActivityEntry(
+          operation: 'Download',
+          subject: song.title,
+          status: ActivityStatus.success,
+          songId: song.id,
+          message: note));
+      unawaited(NotificationService.instance
+          .showIfBackground('Download complete', song.title));
+      if (syncLyricsFromServer) {
+        unawaited(LyricsService.instance
+            .warmUp(song, baseUrl: backendBaseUrl));
+      }
+    } else if (cancelled) {
+      _record(ActivityEntry(
+          operation: 'Download',
+          subject: song.title,
+          status: ActivityStatus.cancelled,
+          songId: song.id));
+    } else {
       _record(ActivityEntry(
           operation: 'Download',
           subject: song.title,
           status: ActivityStatus.error,
-          message: e.toString().replaceFirst('Exception: ', '')));
-      await saveState();
-      return false;
+          songId: song.id,
+          message: error));
+      unawaited(NotificationService.instance
+          .showIfBackground('Download failed', '${song.title}: $error'));
+    }
+    await saveState();
+    _pumpDownloads();
+  }
+
+  void _applyServerStatus(Song song, Map<String, dynamic> j) {
+    final percent = (j['percent'] as num?)?.toDouble();
+    switch (j['state']) {
+      case 'downloading':
+        song.downloadStage = 'downloading';
+        song.downloadProgress = ((percent ?? 0) / 100).clamp(0.0, 1.0);
+      case 'converting':
+        song.downloadStage = 'converting';
+        song.downloadProgress = 0.0; // no percentage while converting
+      case 'queued':
+        song.downloadStage = 'queued'; // waiting for a free server slot
+        song.downloadProgress = 0.0;
+      default:
+        song.downloadStage = 'preparing';
+        song.downloadProgress = 0.0;
+    }
+    song.downloadEtaSeconds = (j['eta_seconds'] as num?)?.round();
+    notifyListeners();
+  }
+
+  /// Sleeps in short steps so a cancel is noticed quickly.
+  Future<void> _sleep(_DownloadJob job, Duration d) async {
+    var left = d.inMilliseconds;
+    while (left > 0) {
+      job.throwIfCancelled();
+      final step = left < 500 ? left : 500;
+      await Future<void>.delayed(Duration(milliseconds: step));
+      left -= step;
+    }
+  }
+
+  /// Starts the job on the server and waits until the MP3 is ready.
+  Future<void> _prepareOnServer(
+      String videoId, Song song, _DownloadJob job) async {
+    final base = backendBaseUrl;
+    Future<http.Response> get(String path) =>
+        http.get(Uri.parse('$base$path')).timeout(const Duration(seconds: 8));
+
+    var res = await get('/prepare/$videoId');
+    // older server without /prepare: /download simply blocks until ready
+    if (res.statusCode == 404) return;
+    if (res.statusCode != 200) {
+      throw Exception('Server returned status ${res.statusCode}');
+    }
+
+    final deadline = DateTime.now().add(const Duration(minutes: 30));
+    var failures = 0;
+    while (true) {
+      job.throwIfCancelled();
+      if (DateTime.now().isAfter(deadline)) {
+        throw TimeoutException('The server took too long to prepare the file');
+      }
+      try {
+        res = await get('/status/$videoId');
+        failures = 0;
+        if (res.statusCode != 200) {
+          throw HttpException('status endpoint returned ${res.statusCode}');
+        }
+        final j = jsonDecode(res.body) as Map<String, dynamic>;
+        switch (j['state']) {
+          case 'ready':
+            return;
+          case 'error':
+            throw Exception(j['message'] ?? 'The server failed to prepare it');
+          case 'not_started':
+            // e.g. the server restarted meanwhile: ask it to start again
+            await get('/prepare/$videoId');
+            _applyServerStatus(song, j);
+          default:
+            _applyServerStatus(song, j);
+        }
+      } on SocketException catch (e) {
+        if (++failures >= 15) rethrow;
+        _log('status poll failed ($failures): $e');
+      } on HttpException catch (e) {
+        if (++failures >= 15) rethrow;
+        _log('status poll failed ($failures): $e');
+      } on TimeoutException catch (e) {
+        if (++failures >= 15) rethrow;
+        _log('status poll failed ($failures): $e');
+      } on http.ClientException catch (e) {
+        if (++failures >= 15) rethrow;
+        _log('status poll failed ($failures): $e');
+      }
+      await _sleep(job, const Duration(seconds: 2));
+    }
+  }
+
+  /// Fetches the finished file. A dropped connection is retried (the server
+  /// keeps the MP3 for a while, so a retry is quick).
+  Future<String> _fetchWithRetry(
+      String videoId, Song song, _DownloadJob job) async {
+    const maxAttempts = 3;
+    for (var attempt = 1;; attempt++) {
+      job.throwIfCancelled();
+      try {
+        return await _fetchFromServer(videoId, song, job);
+      } on SocketException catch (e) {
+        if (job.cancelled) throw const _DownloadCancelled();
+        if (attempt >= maxAttempts) rethrow;
+        _log('Connection lost (attempt $attempt/$maxAttempts): $e');
+      } on HttpException catch (e) {
+        if (job.cancelled) throw const _DownloadCancelled();
+        if (attempt >= maxAttempts) rethrow;
+        _log('Connection lost (attempt $attempt/$maxAttempts): $e');
+      } on TimeoutException catch (e) {
+        if (attempt >= maxAttempts) rethrow;
+        _log('Timeout (attempt $attempt/$maxAttempts): $e');
+      }
+      song.downloadProgress = 0.0;
+      notifyListeners();
+      await _sleep(job, const Duration(seconds: 3));
+    }
+  }
+
+  Future<String> _fetchFromServer(
+      String videoId, Song song, _DownloadJob job) async {
+    final uri = Uri.parse('$backendBaseUrl/download/$videoId');
+    _log('_fetchFromServer: GET $uri');
+
+    final songsDir = await _getSongsDirectory();
+    final outPath = '${songsDir.path}/${song.id}.mp3';
+
+    song.downloadStage = 'transferring';
+    song.downloadEtaSeconds = null;
+    song.downloadProgress = 0.0;
+    notifyListeners();
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    job.client = client;
+    try {
+      final request = await client.getUrl(uri);
+      // instant when /prepare was used; may take minutes on an older server
+      final response = await request.close().timeout(const Duration(minutes: 8));
+      if (response.statusCode != 200) {
+        throw Exception('Backend returned status ${response.statusCode}');
+      }
+
+      final sink = File(outPath).openWrite();
+      final total = response.contentLength;
+      var received = 0;
+      try {
+        await for (final chunk in response) {
+          sink.add(chunk);
+          received += chunk.length;
+          if (total > 0) {
+            song.downloadProgress = received / total;
+            notifyListeners();
+          }
+        }
+      } finally {
+        await sink.close();
+      }
+      _log('_fetchFromServer completed, saved to $outPath');
+      return outPath;
+    } finally {
+      client.close(force: true);
+      job.client = null;
     }
   }
 
@@ -845,123 +1150,6 @@ class MusicService extends ChangeNotifier {
       notifyListeners();
       _log('Download/convert error: $e');
     }
-  }
-
-  /// The backend needs a few minutes before it starts sending the file, and
-  /// the connection can drop meanwhile (screen lock, Wi-Fi hiccup). The backend
-  /// keeps the finished MP3 for a while, so a retry is usually instant.
-  /// Only connection-level failures are retried, not HTTP error statuses.
-  Future<String> _downloadFromBackendWithRetry(
-      String videoId, Song song) async {
-    const maxAttempts = 3;
-    for (var attempt = 1;; attempt++) {
-      try {
-        return await _downloadFromBackend(videoId, song);
-      } on SocketException catch (e) {
-        if (attempt >= maxAttempts) rethrow;
-        _log('Connection lost (attempt $attempt/$maxAttempts): $e');
-      } on HttpException catch (e) {
-        if (attempt >= maxAttempts) rethrow;
-        _log('Connection lost (attempt $attempt/$maxAttempts): $e');
-      } on TimeoutException catch (e) {
-        if (attempt >= maxAttempts) rethrow;
-        _log('Timeout (attempt $attempt/$maxAttempts): $e');
-      }
-      song.downloadProgress = 0.0;
-      notifyListeners();
-      await Future<void>.delayed(const Duration(seconds: 3));
-    }
-  }
-
-  Future<void> _pollServerStatus(
-      String videoId, Song song, bool Function() stop) async {
-    try {
-      final res = await http
-          .get(Uri.parse('$backendBaseUrl/status/$videoId'))
-          .timeout(const Duration(seconds: 4));
-      if (stop() || res.statusCode != 200) return;
-      final j = jsonDecode(res.body) as Map<String, dynamic>;
-      final percent = (j['percent'] as num?)?.toDouble();
-      switch (j['state']) {
-        case 'downloading':
-          song.downloadStage = 'downloading';
-          song.downloadProgress = ((percent ?? 0) / 100).clamp(0.0, 1.0);
-        case 'converting':
-          song.downloadStage = 'converting';
-          song.downloadProgress = 0.0; // no percentage while converting
-        case 'ready':
-          song.downloadStage = 'converting';
-          song.downloadProgress = 1.0;
-        default:
-          song.downloadStage = 'preparing';
-          song.downloadProgress = 0.0;
-      }
-      song.downloadEtaSeconds = (j['eta_seconds'] as num?)?.round();
-      notifyListeners();
-    } catch (e) {
-      _log('status poll failed: $e'); // the download itself keeps going
-    }
-  }
-
-  Future<String> _downloadFromBackend(String videoId, Song song) async {
-    final uri = Uri.parse('$backendBaseUrl/download/$videoId');
-    _log('_downloadFromBackend: GET $uri');
-
-    final songsDir = await _getSongsDirectory();
-    final outPath = '${songsDir.path}/${song.id}.mp3';
-
-    song.downloadStage = 'preparing';
-    song.downloadEtaSeconds = null;
-    song.downloadProgress = 0.0;
-    notifyListeners();
-
-    // While the backend downloads/converts it sends nothing, so ask
-    // /status/{videoId} for the real progress until the file starts arriving.
-    var transferStarted = false;
-    final poller = Timer.periodic(const Duration(seconds: 2), (_) async {
-      if (transferStarted) return;
-      await _pollServerStatus(videoId, song, () => transferStarted);
-    });
-
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 15);
-    final HttpClientResponse response;
-    try {
-      final request = await client.getUrl(uri);
-      // the backend may spend minutes converting before it answers
-      response = await request.close().timeout(const Duration(minutes: 8));
-    } finally {
-      transferStarted = true;
-      poller.cancel();
-    }
-
-    if (response.statusCode != 200) {
-      throw Exception('Backend returned status ${response.statusCode}');
-    }
-    song.downloadStage = 'transferring';
-    song.downloadEtaSeconds = null;
-    song.downloadProgress = 0.0;
-    notifyListeners();
-
-    final file = File(outPath);
-    final sink = file.openWrite();
-
-    final total = response.contentLength;
-    var received = 0;
-
-    await for (final chunk in response) {
-      sink.add(chunk);
-      received += chunk.length;
-      if (total > 0) {
-        song.downloadProgress = received / total;
-        notifyListeners();
-      }
-    }
-
-    await sink.close();
-
-    _log('_downloadFromBackend completed, saved to $outPath');
-    return outPath;
   }
 
   // ---------------------------------------------------------------------------
@@ -1254,11 +1442,12 @@ class MusicService extends ChangeNotifier {
       artist: json['artist'] as String,
       youtubeUrl: json['youtubeUrl'] as String,
       localPath: json['localPath'] as String?,
-      isDownloading: json['isDownloading'] as bool? ?? false,
+      isDownloading: false, // a job never survives a restart; see pendingDownloads
       downloadProgress: (json['downloadProgress'] as num?)?.toDouble() ?? 0.0,
       isFavorite: json['isFavorite'] as bool? ?? false,
       lastPlayedAt: DateTime.tryParse(json['lastPlayedAt'] as String? ?? ''),
       thumbnailUrl: json['thumbnailUrl'] as String?,
+      lyricsOffsetMs: (json['lyricsOffsetMs'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -1274,6 +1463,7 @@ class MusicService extends ChangeNotifier {
       'isFavorite': s.isFavorite,
       'lastPlayedAt': s.lastPlayedAt?.toIso8601String(),
       'thumbnailUrl': s.thumbnailUrl,
+      'lyricsOffsetMs': s.lyricsOffsetMs,
     };
   }
 
@@ -1288,6 +1478,8 @@ class MusicService extends ChangeNotifier {
         'backendBaseUrl': backendBaseUrl,
         'crossfadeSeconds': crossfadeSeconds,
         'showLyrics': showLyrics,
+        'syncLyricsFromServer': syncLyricsFromServer,
+        'pendingDownloads': pendingDownloadIds,
         'volume': volume,
       };
       await file.writeAsString(jsonEncode(data), flush: true);
@@ -1341,6 +1533,11 @@ class MusicService extends ChangeNotifier {
           decoded['backendBaseUrl'] as String? ?? kDefaultBackendBaseUrl;
       crossfadeSeconds = (decoded['crossfadeSeconds'] as num?)?.toInt() ?? 0;
       showLyrics = decoded['showLyrics'] as bool? ?? true;
+      syncLyricsFromServer = decoded['syncLyricsFromServer'] as bool? ?? true;
+      _resumeDownloadIds
+        ..clear()
+        ..addAll((decoded['pendingDownloads'] as List<dynamic>? ?? [])
+            .map((e) => e as String));
       volume = ((decoded['volume'] as num?)?.toDouble() ?? 1.0).clamp(0.0, 1.0);
 
       _log(

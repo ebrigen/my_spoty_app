@@ -31,11 +31,6 @@ class _SongTileState extends State<SongTile> {
     if (mounted) setState(() {});
   }
 
-  double _ringProgress(Song s) =>
-      (s.downloadStage == 'converting' || s.downloadStage == 'preparing')
-          ? 0.0
-          : s.downloadProgress;
-
   @override
   Widget build(BuildContext context) {
     final s = widget.song;
@@ -59,8 +54,15 @@ class _SongTileState extends State<SongTile> {
               setState(() {});
             },
           ),
-          if (s.isDownloading)
-            DownloadProgress(progress: _ringProgress(s))
+          if (s.isDownloading) ...[
+            DownloadProgress(
+                progress: s.progressIsIndeterminate ? 0.0 : s.downloadProgress),
+            IconButton(
+              icon: const Icon(Icons.close),
+              tooltip: 'Cancel download',
+              onPressed: () => music.cancelDownload(s),
+            ),
+          ]
           else
             IconButton(
               icon:

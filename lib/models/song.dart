@@ -7,12 +7,13 @@ class Song {
   bool isDownloading;
   double downloadProgress;
   // live download details (not persisted)
-  // stage: preparing | downloading | converting | transferring
+  // stage: queued | preparing | downloading | converting | transferring
   String downloadStage = 'preparing';
   int? downloadEtaSeconds;
   bool isFavorite;
   DateTime? lastPlayedAt;
   String? thumbnailUrl;
+  int lyricsOffsetMs = 0; // + = show lyrics later
 
   Song({
     required this.id,
@@ -25,5 +26,14 @@ class Song {
     this.isFavorite = false,
     this.lastPlayedAt,
     this.thumbnailUrl,
+    this.lyricsOffsetMs = 0,
   });
+
+  /// True while there is no real percentage to show (waiting, preparing or
+  /// converting on the server).
+  bool get progressIsIndeterminate =>
+      downloadStage == 'queued' ||
+      downloadStage == 'preparing' ||
+      downloadStage == 'converting' ||
+      downloadProgress <= 0;
 }

@@ -1,4 +1,4 @@
-enum ActivityStatus { started, success, error }
+enum ActivityStatus { started, success, error, cancelled }
 
 class ActivityEntry {
   final DateTime time;
@@ -6,12 +6,14 @@ class ActivityEntry {
   final String subject; // song title
   final ActivityStatus status;
   final String? message;
+  final String? songId; // lets the UI offer "Retry"
 
   ActivityEntry({
     required this.operation,
     required this.subject,
     required this.status,
     this.message,
+    this.songId,
     DateTime? time,
   }) : time = time ?? DateTime.now();
 
@@ -21,6 +23,7 @@ class ActivityEntry {
         'subject': subject,
         'status': status.name,
         'message': message,
+        'songId': songId,
       };
 
   factory ActivityEntry.fromJson(Map<String, dynamic> j) => ActivityEntry(
@@ -32,5 +35,6 @@ class ActivityEntry {
           orElse: () => ActivityStatus.error,
         ),
         message: j['message'] as String?,
+        songId: j['songId'] as String?,
       );
 }

@@ -56,9 +56,26 @@ class _ActivityHistoryScreenState extends State<ActivityHistoryScreen> {
                   ActivityStatus.started => (Icons.sync, Colors.blueGrey),
                   ActivityStatus.success => (Icons.check_circle, Colors.green),
                   ActivityStatus.error => (Icons.error, Colors.red),
+                  ActivityStatus.cancelled => (Icons.cancel, Colors.grey),
                 };
+                final song = e.songId == null
+                    ? null
+                    : music.allSongs
+                        .where((s) => s.id == e.songId)
+                        .firstOrNull;
+                final canRetry = (e.status == ActivityStatus.error ||
+                        e.status == ActivityStatus.cancelled) &&
+                    song != null &&
+                    song.localPath == null &&
+                    !song.isDownloading;
                 return ListTile(
                   leading: Icon(icon, color: color),
+                  trailing: canRetry
+                      ? TextButton(
+                          onPressed: () => music.downloadSong(song),
+                          child: const Text('Retry'),
+                        )
+                      : null,
                   title: Text('${e.operation}: ${e.subject}'),
                   subtitle: Text(
                     [

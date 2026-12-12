@@ -41,12 +41,6 @@ class _YoutubeSearchPageState extends State<YoutubeSearchPage> {
     if (mounted && _downloading.isNotEmpty) setState(() {});
   }
 
-  double _ringProgress(Song? s) => s == null ||
-          s.downloadStage == 'converting' ||
-          s.downloadStage == 'preparing'
-      ? 0.0
-      : s.downloadProgress;
-
   Future<void> _doSearch() async {
     final query = _controller.text.trim();
     if (query.isEmpty) return;
@@ -181,7 +175,25 @@ class _YoutubeSearchPageState extends State<YoutubeSearchPage> {
                           ].whereType<String>().join(' • '),
                         ),
                   trailing: isDownloading
-                      ? DownloadProgress(progress: _ringProgress(_activeSongs[r.videoId]))
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            DownloadProgress(
+                                progress: _activeSongs[r.videoId]
+                                            ?.progressIsIndeterminate ??
+                                        true
+                                    ? 0.0
+                                    : _activeSongs[r.videoId]!
+                                        .downloadProgress),
+                            if (_activeSongs[r.videoId] != null)
+                              IconButton(
+                                icon: const Icon(Icons.close),
+                                tooltip: 'Cancel download',
+                                onPressed: () => _musicService
+                                    .cancelDownload(_activeSongs[r.videoId]!),
+                              ),
+                          ],
+                        )
                       : IconButton(
                           icon: Icon(isDownloaded
                               ? Icons.check_circle

@@ -137,6 +137,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                           position: pos,
                           duration: dur,
                           onSeek: music.seek,
+                          onOffsetChanged: (ms) =>
+                              music.setLyricsOffset(song, ms),
                         )
                       : Center(
                           child: LayoutBuilder(

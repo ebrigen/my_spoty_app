@@ -107,6 +107,10 @@ class _MainScreenState extends State<MainScreen> {
 
   void _showError(ActivityEntry e) {
     if (!mounted) return;
+    final retrySong = MusicService()
+        .allSongs
+        .where((s) => s.id == e.songId && s.localPath == null)
+        .firstOrNull;
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -114,6 +118,14 @@ class _MainScreenState extends State<MainScreen> {
         title: Text('${e.operation} failed'),
         content: Text('${e.subject}\n\n${e.message ?? 'Unknown error'}'),
         actions: [
+          if (retrySong != null)
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                MusicService().downloadSong(retrySong);
+              },
+              child: const Text('Retry'),
+            ),
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
