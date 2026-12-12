@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import '../models/song.dart';
 import '../services/music_service.dart';
 import '../models/youtube_search_result.dart';
+import '../widgets/cover_art.dart';
+import '../widgets/download_progress.dart';
 
 class YoutubeSearchPage extends StatefulWidget {
   const YoutubeSearchPage({super.key});
@@ -17,6 +19,33 @@ class _YoutubeSearchPageState extends State<YoutubeSearchPage> {
   bool _isSearching = false;
   List<YoutubeSearchResult> _results = [];
   String? _error;
+  final Set<String> _downloading = {};
+  // videoId -> song being downloaded (carries the live progress)
+  final Map<String, Song> _activeSongs = {};
+  final Set<String> _downloaded = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _musicService.addListener(_onServiceChange);
+  }
+
+  @override
+  void dispose() {
+    _musicService.removeListener(_onServiceChange);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onServiceChange() {
+    if (mounted && _downloading.isNotEmpty) setState(() {});
+  }
+
+  double _ringProgress(Song? s) => s == null ||
+          s.downloadStage == 'converting' ||
+          s.downloadStage == 'preparing'
+      ? 0.0
+      : s.downloadProgress;
 
   Future<void> _doSearch() async {
     final query = _controller.text.trim();
@@ -45,21 +74,39 @@ class _YoutubeSearchPageState extends State<YoutubeSearchPage> {
   }
 
   Future<void> _downloadResult(YoutubeSearchResult r) async {
+    // evita download multipli dello stesso video
+    if (_downloading.contains(r.videoId) || _downloaded.contains(r.videoId)) {
+      return;
+    }
+    setState(() => _downloading.add(r.videoId));
+
     // crea un Song “dinamico” usando il videoId
     final song = Song(
       id: DateTime.now().millisecondsSinceEpoch.toString(),
       title: r.title,
       artist: r.channel ?? 'Unknown',
       youtubeUrl: 'https://www.youtube.com/watch?v=${r.videoId}',
+      thumbnailUrl: r.thumbnail,
     );
+
+    _activeSongs[r.videoId] = song;
 
     // opzionale: aggiungi alla lista canzoni/queue
     _musicService.allSongs.add(song);
     _musicService.addToQueue(song);
 
-    await _musicService.downloadSong(song);
+    var ok = false;
+    try {
+      ok = await _musicService.downloadSong(song);
+      if (ok) _downloaded.add(r.videoId);
+    } finally {
+      _downloading.remove(r.videoId);
+      _activeSongs.remove(r.videoId);
+      if (mounted) setState(() {});
+    }
 
-    if (!mounted) return;
+    // failures are reported by the global error popup
+    if (!ok || !mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('Download completato: ${song.title}')),
     );
@@ -116,23 +163,33 @@ class _YoutubeSearchPageState extends State<YoutubeSearchPage> {
                     ? '${duration.inMinutes}:${(duration.inSeconds % 60).toString().padLeft(2, '0')}'
                     : '';
 
+                final isDownloading = _downloading.contains(r.videoId);
+                final isDownloaded = _downloaded.contains(r.videoId);
+                final locked = isDownloading || isDownloaded;
+
                 return ListTile(
-                  leading: r.thumbnail != null
-                      ? Image.network(r.thumbnail!,
-                          width: 56, height: 56, fit: BoxFit.cover)
-                      : const Icon(Icons.music_note),
+                  leading: CoverArt(seed: r.videoId, url: r.thumbnail),
                   title: Text(r.title),
-                  subtitle: Text(
-                    [
-                      if (r.channel != null) r.channel,
-                      if (durationText.isNotEmpty) durationText,
-                    ].whereType<String>().join(' • '),
-                  ),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.download),
-                    onPressed: () => _downloadResult(r),
-                  ),
-                  onTap: () => _downloadResult(r), // tap = scarica
+                  subtitle: isDownloading
+                      ? (_activeSongs[r.videoId] != null
+                          ? DownloadStatus(song: _activeSongs[r.videoId]!)
+                          : const Text('Preparing on server…'))
+                      : Text(
+                          [
+                            if (r.channel != null) r.channel,
+                            if (durationText.isNotEmpty) durationText,
+                          ].whereType<String>().join(' • '),
+                        ),
+                  trailing: isDownloading
+                      ? DownloadProgress(progress: _ringProgress(_activeSongs[r.videoId]))
+                      : IconButton(
+                          icon: Icon(isDownloaded
+                              ? Icons.check_circle
+                              : Icons.download),
+                          onPressed: locked ? null : () => _downloadResult(r),
+                        ),
+                  onTap:
+                      locked ? null : () => _downloadResult(r), // tap = scarica
                 );
               },
             ),

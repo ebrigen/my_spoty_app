@@ -16,7 +16,16 @@ const _coverColors = <int>[
 ];
 
 const _coverIcons = <String>[
-  '🎵', '🎸', '🎧', '🔥', '💜', '🌙', '⚡', '🚗', '💪', '😌',
+  '🎵',
+  '🎸',
+  '🎧',
+  '🔥',
+  '💜',
+  '🌙',
+  '⚡',
+  '🚗',
+  '💪',
+  '😌',
 ];
 
 class PlaylistDetailScreen extends StatefulWidget {
@@ -32,8 +41,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   final Set<String> _selected = {};
   bool _selectMode = false;
 
-  Playlist? get playlist => music.playlists
-      .firstWhere((p) => p.id == widget.playlistId,
+  Playlist? get playlist =>
+      music.playlists.firstWhere((p) => p.id == widget.playlistId,
           orElse: () => Playlist(id: '', name: 'Unknown', songIds: []));
 
   @override
@@ -249,9 +258,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: _selectMode
-            ? Text('${_selected.length} selected')
-            : Text(p.name),
+        title:
+            _selectMode ? Text('${_selected.length} selected') : Text(p.name),
         actions: [
           if (_selectMode) ...[
             IconButton(
@@ -299,7 +307,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         ],
       ),
       body: songs.isEmpty
-          ? const Center(child: Text('This playlist is empty.\nTap + to add songs.'))
+          ? const Center(
+              child: Text('This playlist is empty.\nTap + to add songs.'))
           : ReorderableListView.builder(
               itemCount: songs.length,
               onReorder: (oldIndex, newIndex) {

@@ -83,7 +83,7 @@ final class MediaControlsPlugin: NSObject, FlutterPlugin {
 
     // MARK: - Method channel handler (Dart -> native)
 
-    private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
         case "start", "stop":
             // iOS background audio is handled by the system via

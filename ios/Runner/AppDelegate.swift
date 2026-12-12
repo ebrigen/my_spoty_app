@@ -16,3 +16,6 @@ import UIKit
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 }
+
+// iOS 26 requires UIScene lifecycle adoption.
+class SceneDelegate: FlutterSceneDelegate {}

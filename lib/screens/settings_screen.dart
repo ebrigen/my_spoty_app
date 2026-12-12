@@ -57,6 +57,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             label: '${music.crossfadeSeconds}s',
             onChanged: (v) => music.setCrossfadeSeconds(v.round()),
           ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.lyrics_outlined),
+            title: const Text('Show lyrics when playing'),
+            subtitle: const Text('Opens lyrics on the Now Playing screen'),
+            value: music.showLyrics,
+            onChanged: music.setShowLyrics,
+          ),
           const Divider(height: 32),
           const Text(
             'Downloads',

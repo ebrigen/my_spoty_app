@@ -33,10 +33,16 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
       context: context,
       builder: (_) => AlertDialog(
         title: const Text('Create playlist'),
-        content: TextField(controller: controller, decoration: const InputDecoration(hintText: 'Playlist name')),
+        content: TextField(
+            controller: controller,
+            decoration: const InputDecoration(hintText: 'Playlist name')),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-          ElevatedButton(onPressed: () => Navigator.pop(context, controller.text), child: const Text('Create')),
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(context, controller.text),
+              child: const Text('Create')),
         ],
       ),
     );
@@ -51,7 +57,8 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
       appBar: AppBar(
         title: const Text('Playlists'),
         actions: [
-          IconButton(icon: const Icon(Icons.add), onPressed: _createPlaylistDialog),
+          IconButton(
+              icon: const Icon(Icons.add), onPressed: _createPlaylistDialog),
         ],
       ),
       body: ListView.builder(
@@ -62,7 +69,8 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
             playlist: p,
             onTap: () => Navigator.push(
               context,
-              MaterialPageRoute(builder: (_) => PlaylistDetailScreen(playlistId: p.id)),
+              MaterialPageRoute(
+                  builder: (_) => PlaylistDetailScreen(playlistId: p.id)),
             ),
           );
         },

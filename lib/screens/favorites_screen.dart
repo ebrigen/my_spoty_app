@@ -32,11 +32,11 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Favorites')),
       body: favs.isEmpty
-        ? const Center(child: Text('No favorites yet'))
-        : ListView.builder(
-            itemCount: favs.length,
-            itemBuilder: (_, i) => SongTile(song: favs[i]),
-          ),
+          ? const Center(child: Text('No favorites yet'))
+          : ListView.builder(
+              itemCount: favs.length,
+              itemBuilder: (_, i) => SongTile(song: favs[i]),
+            ),
     );
   }
 }

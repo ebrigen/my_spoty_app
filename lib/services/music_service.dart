@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:ffmpeg_kit_min_gpl/ffmpeg_kit.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 
+import '../models/activity_entry.dart';
 import '../models/playlist.dart';
 import '../models/song.dart';
 import '../models/youtube_search_result.dart';
@@ -89,6 +90,31 @@ class MusicService extends ChangeNotifier {
   final List<Song> queue = [];
   final List<Playlist> playlists = [];
   Song? currentSong;
+
+  // ---- Activity history (persisted, capped) ----
+  static const int _maxActivityEntries = 200;
+  final List<ActivityEntry> activityLog = [];
+  final StreamController<ActivityEntry> _errorController =
+      StreamController<ActivityEntry>.broadcast();
+
+  /// Emits every operation that ended in error, so the UI can show a popup.
+  Stream<ActivityEntry> get errors => _errorController.stream;
+
+  void _record(ActivityEntry entry) {
+    activityLog.add(entry);
+    if (activityLog.length > _maxActivityEntries) {
+      activityLog.removeRange(0, activityLog.length - _maxActivityEntries);
+    }
+    if (entry.status == ActivityStatus.error) _errorController.add(entry);
+    notifyListeners();
+  }
+
+  void clearActivityLog() {
+    activityLog.clear();
+    notifyListeners();
+    unawaited(saveState());
+  }
+
   bool isPlaying = false;
   bool isShuffle = false;
   bool isRepeat = false;
@@ -99,11 +125,29 @@ class MusicService extends ChangeNotifier {
   // ---- Settings (persisted) ----
   String backendBaseUrl = kDefaultBackendBaseUrl;
   int crossfadeSeconds = 0;
+  bool showLyrics = true; // show lyrics on Now Playing by default
+  double volume = 1.0; // 0.0 - 1.0, app-level player volume
 
   void setBackendUrl(String url) {
     final trimmed = url.trim();
     backendBaseUrl = trimmed.isEmpty ? kDefaultBackendBaseUrl : trimmed;
     _log('Backend URL set to: $backendBaseUrl');
+    notifyListeners();
+    unawaited(saveState());
+  }
+
+  void setVolume(double v) {
+    volume = v.clamp(0.0, 1.0);
+    // during a crossfade the fade loop applies [volume] on its next step
+    if (!_crossfading) {
+      unawaited(_activePlayer.setVolume(volume));
+    }
+    notifyListeners();
+    // persisted by the UI on slider release (saveState), not on every tick
+  }
+
+  void setShowLyrics(bool v) {
+    showLyrics = v;
     notifyListeners();
     unawaited(saveState());
   }
@@ -284,13 +328,14 @@ class MusicService extends ChangeNotifier {
       _cancelCrossfade();
       await _playerA.stop();
       await _playerB.stop();
-      await _playerA.setVolume(1.0);
-      await _playerB.setVolume(1.0);
+      await _playerA.setVolume(volume);
+      await _playerB.setVolume(volume);
       _aActive = true;
 
       await _activePlayer.play(DeviceFileSource(song.localPath!));
       currentSong = song;
       isPlaying = true;
+      _markPlayed(song);
       _log('Playback started for "${song.title}"');
       notifyListeners();
       await _startBackgroundService();
@@ -299,6 +344,24 @@ class MusicService extends ChangeNotifier {
     } catch (e) {
       _log('Error in playSong: $e');
     }
+  }
+
+  void _markPlayed(Song song) {
+    song.lastPlayedAt = DateTime.now();
+    unawaited(saveState());
+  }
+
+  /// Replaces the queue with [songs] (downloaded ones only) and starts playing.
+  Future<void> playList(List<Song> songs, {bool shuffle = false}) async {
+    final playable = songs.where((s) => s.localPath != null).toList();
+    if (playable.isEmpty) return;
+    queue
+      ..clear()
+      ..addAll(playable);
+    isShuffle = shuffle;
+    final first =
+        shuffle ? playable[_random.nextInt(playable.length)] : playable.first;
+    await playSong(first);
   }
 
   Future<void> pauseResume() async {
@@ -492,8 +555,7 @@ class MusicService extends ChangeNotifier {
       await incoming.play(DeviceFileSource(nextSong.localPath!));
 
       // Fade over the shorter of: remaining track time, configured crossfade.
-      final fadeMs =
-          remaining.inMilliseconds.clamp(0, crossfadeSeconds * 1000);
+      final fadeMs = remaining.inMilliseconds.clamp(0, crossfadeSeconds * 1000);
       const steps = 20;
       final stepMs = fadeMs ~/ steps;
 
@@ -502,15 +564,16 @@ class MusicService extends ChangeNotifier {
         await Future<void>.delayed(Duration(milliseconds: stepMs));
         if (gen != _crossfadeGen) return;
         final t = i / steps;
-        await incoming.setVolume(t);
-        await outgoing.setVolume(1.0 - t);
+        await incoming.setVolume(t * volume);
+        await outgoing.setVolume((1.0 - t) * volume);
       }
       if (gen != _crossfadeGen) return;
 
       await outgoing.stop();
-      await outgoing.setVolume(1.0);
+      await outgoing.setVolume(volume);
       _aActive = !_aActive;
       currentSong = nextSong;
+      _markPlayed(nextSong);
       _crossfading = false;
       _log('Crossfade complete, now playing "${nextSong.title}"');
       notifyListeners();
@@ -520,8 +583,8 @@ class MusicService extends ChangeNotifier {
       _cancelCrossfade();
       try {
         await incoming.stop();
-        await incoming.setVolume(1.0);
-        await outgoing.setVolume(1.0);
+        await incoming.setVolume(volume);
+        await outgoing.setVolume(volume);
       } catch (_) {}
     }
   }
@@ -634,8 +697,13 @@ class MusicService extends ChangeNotifier {
   // ---------------------------------------------------------------------------
   // DOWNLOAD (BACKEND)
   // ---------------------------------------------------------------------------
-  Future<void> downloadSong(Song song) async {
+  /// Returns true if the song is available locally after the call.
+  Future<bool> downloadSong(Song song) async {
     _log('downloadSong called for "${song.title}" (id=${song.id})');
+    _record(ActivityEntry(
+        operation: 'Download',
+        subject: song.title,
+        status: ActivityStatus.started));
     song.isDownloading = true;
     song.downloadProgress = 0.0;
     notifyListeners();
@@ -650,8 +718,13 @@ class MusicService extends ChangeNotifier {
         song.isDownloading = false;
         song.downloadProgress = 1.0;
         notifyListeners();
+        _record(ActivityEntry(
+            operation: 'Download',
+            subject: song.title,
+            status: ActivityStatus.success,
+            message: 'Already on device'));
         await saveState();
-        return;
+        return true;
       }
 
       // 👉 estrai videoId da YouTube URL
@@ -660,20 +733,35 @@ class MusicService extends ChangeNotifier {
         throw Exception('Invalid YouTube URL: missing video id');
       }
 
-      final downloadedPath = await _downloadFromBackend(videoId, song);
+      final downloadedPath = await _downloadFromBackendWithRetry(videoId, song);
 
       song.localPath = downloadedPath;
       song.downloadProgress = 1.0;
       song.isDownloading = false;
       _log('Download completed successfully for "${song.title}"');
-      notifyListeners();
+      _record(ActivityEntry(
+          operation: 'Download',
+          subject: song.title,
+          status: ActivityStatus.success));
       await saveState();
+      return true;
     } catch (e) {
       song.isDownloading = false;
       song.downloadProgress = 0.0;
-      notifyListeners();
-      await saveState();
       _log('Download error (backend): $e');
+      // don't leave a partial mp3 behind: it would look "already downloaded"
+      try {
+        final dir = await _getSongsDirectory();
+        final partial = File('${dir.path}/${song.id}.mp3');
+        if (partial.existsSync()) await partial.delete();
+      } catch (_) {}
+      _record(ActivityEntry(
+          operation: 'Download',
+          subject: song.title,
+          status: ActivityStatus.error,
+          message: e.toString().replaceFirst('Exception: ', '')));
+      await saveState();
+      return false;
     }
   }
 
@@ -759,6 +847,62 @@ class MusicService extends ChangeNotifier {
     }
   }
 
+  /// The backend needs a few minutes before it starts sending the file, and
+  /// the connection can drop meanwhile (screen lock, Wi-Fi hiccup). The backend
+  /// keeps the finished MP3 for a while, so a retry is usually instant.
+  /// Only connection-level failures are retried, not HTTP error statuses.
+  Future<String> _downloadFromBackendWithRetry(
+      String videoId, Song song) async {
+    const maxAttempts = 3;
+    for (var attempt = 1;; attempt++) {
+      try {
+        return await _downloadFromBackend(videoId, song);
+      } on SocketException catch (e) {
+        if (attempt >= maxAttempts) rethrow;
+        _log('Connection lost (attempt $attempt/$maxAttempts): $e');
+      } on HttpException catch (e) {
+        if (attempt >= maxAttempts) rethrow;
+        _log('Connection lost (attempt $attempt/$maxAttempts): $e');
+      } on TimeoutException catch (e) {
+        if (attempt >= maxAttempts) rethrow;
+        _log('Timeout (attempt $attempt/$maxAttempts): $e');
+      }
+      song.downloadProgress = 0.0;
+      notifyListeners();
+      await Future<void>.delayed(const Duration(seconds: 3));
+    }
+  }
+
+  Future<void> _pollServerStatus(
+      String videoId, Song song, bool Function() stop) async {
+    try {
+      final res = await http
+          .get(Uri.parse('$backendBaseUrl/status/$videoId'))
+          .timeout(const Duration(seconds: 4));
+      if (stop() || res.statusCode != 200) return;
+      final j = jsonDecode(res.body) as Map<String, dynamic>;
+      final percent = (j['percent'] as num?)?.toDouble();
+      switch (j['state']) {
+        case 'downloading':
+          song.downloadStage = 'downloading';
+          song.downloadProgress = ((percent ?? 0) / 100).clamp(0.0, 1.0);
+        case 'converting':
+          song.downloadStage = 'converting';
+          song.downloadProgress = 0.0; // no percentage while converting
+        case 'ready':
+          song.downloadStage = 'converting';
+          song.downloadProgress = 1.0;
+        default:
+          song.downloadStage = 'preparing';
+          song.downloadProgress = 0.0;
+      }
+      song.downloadEtaSeconds = (j['eta_seconds'] as num?)?.round();
+      notifyListeners();
+    } catch (e) {
+      _log('status poll failed: $e'); // the download itself keeps going
+    }
+  }
+
   Future<String> _downloadFromBackend(String videoId, Song song) async {
     final uri = Uri.parse('$backendBaseUrl/download/$videoId');
     _log('_downloadFromBackend: GET $uri');
@@ -766,12 +910,38 @@ class MusicService extends ChangeNotifier {
     final songsDir = await _getSongsDirectory();
     final outPath = '${songsDir.path}/${song.id}.mp3';
 
-    final request = await HttpClient().getUrl(uri);
-    final response = await request.close();
+    song.downloadStage = 'preparing';
+    song.downloadEtaSeconds = null;
+    song.downloadProgress = 0.0;
+    notifyListeners();
+
+    // While the backend downloads/converts it sends nothing, so ask
+    // /status/{videoId} for the real progress until the file starts arriving.
+    var transferStarted = false;
+    final poller = Timer.periodic(const Duration(seconds: 2), (_) async {
+      if (transferStarted) return;
+      await _pollServerStatus(videoId, song, () => transferStarted);
+    });
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    final HttpClientResponse response;
+    try {
+      final request = await client.getUrl(uri);
+      // the backend may spend minutes converting before it answers
+      response = await request.close().timeout(const Duration(minutes: 8));
+    } finally {
+      transferStarted = true;
+      poller.cancel();
+    }
 
     if (response.statusCode != 200) {
       throw Exception('Backend returned status ${response.statusCode}');
     }
+    song.downloadStage = 'transferring';
+    song.downloadEtaSeconds = null;
+    song.downloadProgress = 0.0;
+    notifyListeners();
 
     final file = File(outPath);
     final sink = file.openWrite();
@@ -969,6 +1139,40 @@ class MusicService extends ChangeNotifier {
     }
   }
 
+  /// Removes [song] from the library, queue and playlists, and deletes its
+  /// downloaded file (if any).
+  Future<void> deleteSong(Song song) async {
+    if (currentSong == song) {
+      _cancelCrossfade();
+      await _activePlayer.stop();
+      currentSong = null;
+      isPlaying = false;
+      position = Duration.zero;
+      duration = Duration.zero;
+      await _stopBackgroundService();
+    }
+    queue.remove(song);
+    allSongs.remove(song);
+    for (final p in playlists) {
+      p.songIds.remove(song.id);
+    }
+    final path = song.localPath;
+    if (path != null) {
+      try {
+        final f = File(path);
+        if (f.existsSync()) await f.delete();
+      } catch (e) {
+        _log('Error deleting file for "${song.title}": $e');
+      }
+    }
+    _log('Song "${song.title}" deleted');
+    _record(ActivityEntry(
+        operation: 'Delete',
+        subject: song.title,
+        status: ActivityStatus.success));
+    unawaited(saveState());
+  }
+
   // ---------------------------------------------------------------------------
   // PERSISTENT SONGS DIRECTORY + RESTORE
   // ---------------------------------------------------------------------------
@@ -1053,6 +1257,8 @@ class MusicService extends ChangeNotifier {
       isDownloading: json['isDownloading'] as bool? ?? false,
       downloadProgress: (json['downloadProgress'] as num?)?.toDouble() ?? 0.0,
       isFavorite: json['isFavorite'] as bool? ?? false,
+      lastPlayedAt: DateTime.tryParse(json['lastPlayedAt'] as String? ?? ''),
+      thumbnailUrl: json['thumbnailUrl'] as String?,
     );
   }
 
@@ -1066,6 +1272,8 @@ class MusicService extends ChangeNotifier {
       'isDownloading': s.isDownloading,
       'downloadProgress': s.downloadProgress,
       'isFavorite': s.isFavorite,
+      'lastPlayedAt': s.lastPlayedAt?.toIso8601String(),
+      'thumbnailUrl': s.thumbnailUrl,
     };
   }
 
@@ -1076,8 +1284,11 @@ class MusicService extends ChangeNotifier {
       final data = {
         'songs': allSongs.map(_songToJson).toList(),
         'playlists': playlists.map(_playlistToJson).toList(),
+        'activityLog': activityLog.map((e) => e.toJson()).toList(),
         'backendBaseUrl': backendBaseUrl,
         'crossfadeSeconds': crossfadeSeconds,
+        'showLyrics': showLyrics,
+        'volume': volume,
       };
       await file.writeAsString(jsonEncode(data), flush: true);
       _log('State saved to ${file.path}');
@@ -1119,10 +1330,18 @@ class MusicService extends ChangeNotifier {
               .toList(),
         );
 
+      activityLog
+        ..clear()
+        ..addAll(
+          (decoded['activityLog'] as List<dynamic>? ?? [])
+              .map((e) => ActivityEntry.fromJson(e as Map<String, dynamic>)),
+        );
+
       backendBaseUrl =
           decoded['backendBaseUrl'] as String? ?? kDefaultBackendBaseUrl;
-      crossfadeSeconds =
-          (decoded['crossfadeSeconds'] as num?)?.toInt() ?? 0;
+      crossfadeSeconds = (decoded['crossfadeSeconds'] as num?)?.toInt() ?? 0;
+      showLyrics = decoded['showLyrics'] as bool? ?? true;
+      volume = ((decoded['volume'] as num?)?.toDouble() ?? 1.0).clamp(0.0, 1.0);
 
       _log(
         'State loaded: ${allSongs.length} songs, '

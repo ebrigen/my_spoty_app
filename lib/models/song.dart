@@ -6,7 +6,13 @@ class Song {
   String? localPath;
   bool isDownloading;
   double downloadProgress;
+  // live download details (not persisted)
+  // stage: preparing | downloading | converting | transferring
+  String downloadStage = 'preparing';
+  int? downloadEtaSeconds;
   bool isFavorite;
+  DateTime? lastPlayedAt;
+  String? thumbnailUrl;
 
   Song({
     required this.id,
@@ -17,5 +23,7 @@ class Song {
     this.isDownloading = false,
     this.downloadProgress = 0.0,
     this.isFavorite = false,
+    this.lastPlayedAt,
+    this.thumbnailUrl,
   });
 }

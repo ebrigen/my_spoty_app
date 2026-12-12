@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../models/song.dart';
 import '../services/music_service.dart';
+import 'artist_avatar.dart';
+import 'download_progress.dart';
 
 class SongTile extends StatefulWidget {
   final Song song;
@@ -14,9 +16,11 @@ class _SongTileState extends State<SongTile> {
   final music = MusicService();
 
   void _playOrDownload() async {
+    if (widget.song.isDownloading) return;
     if (widget.song.localPath == null) {
-      await music.downloadSong(widget.song);
-      if (widget.song.localPath != null) {
+      // tapping again while downloading is ignored (guard above)
+      final ok = await music.downloadSong(widget.song);
+      if (ok && widget.song.localPath != null) {
         music.addToQueue(widget.song);
         await music.playSong(widget.song);
       }
@@ -24,16 +28,27 @@ class _SongTileState extends State<SongTile> {
       music.addToQueue(widget.song);
       await music.playSong(widget.song);
     }
-    setState(() {});
+    if (mounted) setState(() {});
   }
+
+  double _ringProgress(Song s) =>
+      (s.downloadStage == 'converting' || s.downloadStage == 'preparing')
+          ? 0.0
+          : s.downloadProgress;
 
   @override
   Widget build(BuildContext context) {
     final s = widget.song;
     return ListTile(
-      leading: const CircleAvatar(child: Icon(Icons.music_note)),
-      title: Text(s.title),
-      subtitle: Text(s.artist),
+      leading: SongArtwork(song: s),
+      title: Text(s.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w600)),
+      subtitle: s.isDownloading
+          ? DownloadStatus(song: s)
+          : ArtistLabel(artist: s.artist),
+      onTap: _playOrDownload,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -45,14 +60,11 @@ class _SongTileState extends State<SongTile> {
             },
           ),
           if (s.isDownloading)
-            const SizedBox(
-              height: 24,
-              width: 24,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
+            DownloadProgress(progress: _ringProgress(s))
           else
             IconButton(
-              icon: Icon(s.localPath == null ? Icons.download : Icons.play_arrow),
+              icon:
+                  Icon(s.localPath == null ? Icons.download : Icons.play_arrow),
               onPressed: _playOrDownload,
             ),
         ],
